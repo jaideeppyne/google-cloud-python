@@ -30,7 +30,18 @@ from typing import Any, Optional, Tuple, Type, Union
 from dateutil import relativedelta
 from google.api_core import client_options as client_options_lib
 from google.api_core.universe import UniverseMismatchError
+from google.auth import compute_engine
 from google.auth import credentials as ga_credentials  # type: ignore
+
+try:
+    from google.auth.aio import credentials as _aio_credentials
+
+    _ANONYMOUS_CREDENTIAL_TYPES: tuple[type[Any], ...] = (
+        ga_credentials.AnonymousCredentials,
+        _aio_credentials.AnonymousCredentials,
+    )
+except ImportError:  # pragma: NO COVER
+    _ANONYMOUS_CREDENTIAL_TYPES = (ga_credentials.AnonymousCredentials,)
 from google.cloud._helpers import (
     _RFC3339_MICROS,
     _RFC3339_NO_FRACTION,
@@ -109,6 +120,8 @@ def _get_client_universe(
     return universe
 
 
+# TODO(universe-domain): Replace with google.api_core.universe.validate_credentials_universe
+# once minimum allowed google-api-core version exceeds 2.44.0.
 def _validate_universe(
     client_universe: str, credentials: ga_credentials.Credentials | None
 ) -> None:
@@ -117,15 +130,18 @@ def _validate_universe(
     Args:
         client_universe (str): The universe domain configured via the client options.
         credentials (ga_credentials.Credentials | None): The credentials being
-            used in the client. Validation is skipped when ``None`` or
-            ``AnonymousCredentials``.
+            used in the client. Validation is skipped when ``None``,
+            ``AnonymousCredentials`` (sync or async), or uncached
+            ``compute_engine.Credentials``.
 
     Raises:
         google.api_core.universe.UniverseMismatchError: (subclass of ``ValueError``)
             when ``client_universe`` does not match the universe in ``credentials``.
     """
-    if credentials is None or isinstance(
-        credentials, ga_credentials.AnonymousCredentials
+    if credentials is None or isinstance(credentials, _ANONYMOUS_CREDENTIAL_TYPES):
+        return
+    if isinstance(credentials, compute_engine.Credentials) and not getattr(
+        credentials, "_universe_domain_cached", False
     ):
         return
     cred_universe = getattr(credentials, "universe_domain", None)

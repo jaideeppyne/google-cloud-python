@@ -674,3 +674,22 @@ class TestEnsureBqStorageClientTPC:
 
         assert isinstance(arrow_tbl, pyarrow.Table)
         assert arrow_tbl.to_pydict() == {"name": ["Alice"]}
+
+
+def test_validate_universe_skips_uncached_compute_engine_credentials():
+    from google.auth import compute_engine
+
+    gce_creds = compute_engine.Credentials()
+    gce_creds._universe_domain_cached = False
+    with mock.patch.object(
+        compute_engine.Credentials,
+        "universe_domain",
+        new_callable=mock.PropertyMock,
+        side_effect=AssertionError("MDS should not be queried during init"),
+    ):
+        _helpers._validate_universe(TPC_UNIVERSE, gce_creds)
+
+    gce_creds._universe_domain_cached = True
+    gce_creds._universe_domain = DEFAULT_UNIVERSE
+    with pytest.raises(UniverseMismatchError):
+        _helpers._validate_universe(TPC_UNIVERSE, gce_creds)
