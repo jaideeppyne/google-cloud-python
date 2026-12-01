@@ -17,7 +17,6 @@
 from types import MappingProxyType
 from typing import Any
 from unittest import mock
-from urllib.parse import urlparse
 
 import google.auth
 import pytest
@@ -89,17 +88,6 @@ def make_mock_credentials(
     return FakeScopedQuotaCredentials(universe_domain=universe_domain)
 
 
-def _is_googleapis_host(target_or_url: str) -> bool:
-    if target_or_url.startswith(("http://", "https://")):
-        host = urlparse(target_or_url).hostname
-    else:
-        target = target_or_url.removeprefix("dns:").lstrip("/")
-        if "/" in target:
-            target = target.rsplit("/", 1)[-1]
-        host = urlparse(f"//{target}").hostname
-    return bool(host and (host == "googleapis.com" or host.endswith(".googleapis.com")))
-
-
 @pytest.fixture(autouse=True)
 def clean_tpc_env(monkeypatch):
     """Clear ambient universe and endpoint environment variables for each test."""
@@ -117,7 +105,7 @@ def assert_no_googleapis_calls(monkeypatch):
     unexpected_calls: list[str] = []
 
     def _guard_host(target_or_url: str) -> None:
-        if _is_googleapis_host(target_or_url):  # pragma: NO COVER
+        if "googleapis.com" in target_or_url.lower():  # pragma: NO COVER
             unexpected_calls.append(target_or_url)
             raise ConnectionRefusedError(
                 f"Unexpected googleapis.com call toward: {target_or_url}"
@@ -156,48 +144,6 @@ def assert_no_googleapis_calls(monkeypatch):
 
     yield
     assert unexpected_calls == []
-
-
-class TestGoogleapisHostParser:
-    @pytest.mark.parametrize(
-        ("target", "expected"),
-        [
-            pytest.param(
-                "https://bigquery.googleapis.com/bigquery/v2",
-                True,
-                id="https_gdu_url",
-            ),
-            pytest.param("https://googleapis.com", True, id="bare_gdu_domain"),
-            pytest.param(
-                "bigquerystorage.googleapis.com:443",
-                True,
-                id="grpc_host_port",
-            ),
-            pytest.param(
-                "dns:///bigquerystorage.googleapis.com:443",
-                True,
-                id="grpc_dns_triple_slash",
-            ),
-            pytest.param(
-                "dns://8.8.8.8/bigquerystorage.googleapis.com:443",
-                True,
-                id="grpc_dns_with_authority",
-            ),
-            pytest.param(
-                f"https://bigquery.{TPC_UNIVERSE}/bigquery/v2",
-                False,
-                id="https_tpc_url",
-            ),
-            pytest.param(
-                f"dns:///bigquerystorage.{TPC_UNIVERSE}:443",
-                False,
-                id="grpc_dns_tpc_target",
-            ),
-            pytest.param("http://localhost:9050", False, id="local_emulator"),
-        ],
-    )
-    def test_is_googleapis_host(self, target: str, expected: bool) -> None:
-        assert _is_googleapis_host(target) is expected
 
 
 class TPCClientConformanceMixin:
@@ -694,3 +640,21 @@ def test_validate_universe_skips_uncached_compute_engine_credentials():
     gce_creds._universe_domain = DEFAULT_UNIVERSE
     with pytest.raises(UniverseMismatchError):
         _helpers._validate_universe(TPC_UNIVERSE, gce_creds)
+
+
+def test_validate_universe_skips_none_and_legacy_credentials():
+    _helpers._validate_universe(TPC_UNIVERSE, None)
+
+    class _LegacyCreds:
+        pass
+
+    class _NonStrUniverseCreds:
+        universe_domain = 123
+
+    _helpers._validate_universe(TPC_UNIVERSE, _LegacyCreds())  # type: ignore[arg-type]
+    _helpers._validate_universe(TPC_UNIVERSE, _NonStrUniverseCreds())  # type: ignore[arg-type]
+
+
+def test_validate_universe_skips_async_anonymous_credentials():
+    aio_creds = pytest.importorskip("google.auth.aio.credentials")
+    _helpers._validate_universe(TPC_UNIVERSE, aio_creds.AnonymousCredentials())
