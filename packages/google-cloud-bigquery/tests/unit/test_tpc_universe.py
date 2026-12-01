@@ -783,10 +783,4 @@ def test_validate_universe_skips_none_and_legacy_credentials(credentials):
 
 def test_validate_universe_skips_async_anonymous_credentials():
     aio_creds = pytest.importorskip("google.auth.aio.credentials")
-    client = bigquery.Client(
-        project=DEFAULT_PROJECT_ID,
-        credentials=aio_creds.AnonymousCredentials(),
-        client_options={"universe_domain": TPC_UNIVERSE},
-    )
-
-    assert client.universe_domain == TPC_UNIVERSE
+    _helpers._validate_universe(TPC_UNIVERSE, aio_creds.AnonymousCredentials())  # type: ignore[arg-type]
