@@ -679,15 +679,16 @@ class TestEnsureBqStorageClientTPC:
 def test_validate_universe_skips_uncached_compute_engine_credentials():
     from google.auth import compute_engine
 
-    gce_creds = compute_engine.Credentials()
+    class _TestComputeCredentials(compute_engine.Credentials):
+        @property
+        def universe_domain(self) -> str:
+            if not self._universe_domain_cached:  # pragma: NO COVER
+                raise AssertionError("MDS should not be queried during init")
+            return self._universe_domain
+
+    gce_creds = _TestComputeCredentials()
     gce_creds._universe_domain_cached = False
-    with mock.patch.object(
-        compute_engine.Credentials,
-        "universe_domain",
-        new_callable=mock.PropertyMock,
-        side_effect=AssertionError("MDS should not be queried during init"),
-    ):
-        _helpers._validate_universe(TPC_UNIVERSE, gce_creds)
+    _helpers._validate_universe(TPC_UNIVERSE, gce_creds)
 
     gce_creds._universe_domain_cached = True
     gce_creds._universe_domain = DEFAULT_UNIVERSE

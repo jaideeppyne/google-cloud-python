@@ -149,8 +149,6 @@ def _validate_universe(
         raise UniverseMismatchError(client_universe, cred_universe)
 
 
-# TODO(universe-domain): Replace with google.api_core.universe.inherit_universe_in_client_options
-# once minimum allowed google-api-core version exceeds 2.44.0.
 def _inherit_universe_in_client_options(
     parent_universe: str,
     client_options: client_options_lib.ClientOptions | Mapping[str, Any] | None = None,
