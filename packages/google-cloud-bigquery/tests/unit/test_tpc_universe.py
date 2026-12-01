@@ -23,6 +23,7 @@ import pytest
 import requests
 from google.api_core import client_options as client_options_lib
 from google.api_core.universe import UniverseMismatchError
+from google.auth import compute_engine
 from google.auth import credentials as auth_credentials
 
 from google.cloud import bigquery
@@ -30,6 +31,8 @@ from google.cloud.bigquery import _helpers, dbapi, schema
 from google.cloud.bigquery import table as bq_table
 
 DEFAULT_PROJECT_ID = "test-proj"
+DEFAULT_DATASET_ID = "ds"
+DEFAULT_TABLE_ID = "tbl"
 DEFAULT_UNIVERSE = "googleapis.com"
 TPC_UNIVERSE = "apis-tpclp.goog"
 OTHER_TPC_UNIVERSE = "other-tpc.goog"
@@ -81,7 +84,7 @@ class FakeScopedQuotaCredentials(
         )
 
 
-def make_mock_credentials(
+def make_fake_credentials(
     universe_domain: str = DEFAULT_UNIVERSE,
 ) -> FakeScopedQuotaCredentials:
     """Create fake Credentials configured for the given universe_domain."""
@@ -175,7 +178,7 @@ class TPCClientConformanceMixin:
     def test_explicit_tpc_client_options_routes_to_tpc(
         self, assert_no_googleapis_calls, client_options
     ):
-        creds = make_mock_credentials(TPC_UNIVERSE)
+        creds = make_fake_credentials(TPC_UNIVERSE)
 
         client = self._make_client(
             credentials=creds,
@@ -186,6 +189,14 @@ class TPCClientConformanceMixin:
         assert client.universe_domain == TPC_UNIVERSE
         assert TPC_UNIVERSE in endpoint
         assert "googleapis.com" not in endpoint
+
+    def test_universe_domain_is_read_only(self, assert_no_googleapis_calls):
+        creds = make_fake_credentials(TPC_UNIVERSE)
+        client = self._make_client(
+            credentials=creds,
+            client_options={"universe_domain": TPC_UNIVERSE},
+        )
+
         with pytest.raises(AttributeError):
             setattr(client, "universe_domain", DEFAULT_UNIVERSE)
 
@@ -193,7 +204,7 @@ class TPCClientConformanceMixin:
         self, monkeypatch, assert_no_googleapis_calls
     ):
         monkeypatch.setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", TPC_UNIVERSE)
-        tpc_adc = make_mock_credentials(TPC_UNIVERSE)
+        tpc_adc = make_fake_credentials(TPC_UNIVERSE)
 
         with mock.patch.object(
             google.auth,
@@ -239,7 +250,7 @@ class TPCClientConformanceMixin:
         client_options,
         expected_pattern,
     ):
-        creds = make_mock_credentials(creds_universe)
+        creds = make_fake_credentials(creds_universe)
 
         with pytest.raises(UniverseMismatchError, match=expected_pattern):
             self._make_client(credentials=creds, client_options=client_options)
@@ -250,6 +261,7 @@ class TPCClientConformanceMixin:
         )
         bare_mock.requires_scopes = False
         bare_mock.with_scopes.return_value = bare_mock
+        mock.seal(bare_mock)
 
         client = self._make_client(
             credentials=bare_mock,
@@ -281,6 +293,26 @@ class TestBigQueryClientTPCConformance(TPCClientConformanceMixin):
 class TestEnsureBqStorageClientTPC:
     """Tests for _ensure_bqstorage_client universe propagation and endpoint routing."""
 
+    @pytest.fixture
+    def bigquery_storage(self):
+        return pytest.importorskip("google.cloud.bigquery_storage")
+
+    @pytest.fixture
+    def tpc_client(self, bigquery_storage):
+        return bigquery.Client(
+            project=DEFAULT_PROJECT_ID,
+            credentials=make_fake_credentials(TPC_UNIVERSE),
+            client_options={"universe_domain": TPC_UNIVERSE},
+        )
+
+    @pytest.fixture
+    def custom_endpoint_client(self, bigquery_storage):
+        return bigquery.Client(
+            project=DEFAULT_PROJECT_ID,
+            credentials=make_fake_credentials(DEFAULT_UNIVERSE),
+            client_options={"api_endpoint": TPC_BQ_API_ENDPOINT},
+        )
+
     @pytest.mark.parametrize(
         "make_options",
         [
@@ -301,17 +333,9 @@ class TestEnsureBqStorageClientTPC:
         ],
     )
     def test_inherits_parent_tpc_universe_when_child_universe_unset(
-        self, assert_no_googleapis_calls, make_options
+        self, assert_no_googleapis_calls, tpc_client, make_options
     ):
-        pytest.importorskip("google.cloud.bigquery_storage")
-        creds = make_mock_credentials(TPC_UNIVERSE)
-        client = bigquery.Client(
-            project=DEFAULT_PROJECT_ID,
-            credentials=creds,
-            client_options={"universe_domain": TPC_UNIVERSE},
-        )
-
-        bqstorage_client = client._ensure_bqstorage_client(
+        bqstorage_client = tpc_client._ensure_bqstorage_client(
             client_options=make_options()
         )
 
@@ -320,41 +344,83 @@ class TestEnsureBqStorageClientTPC:
         assert TPC_UNIVERSE in bqstorage_client.api_endpoint
         assert "googleapis.com" not in bqstorage_client.api_endpoint
 
-    def test_preserves_sibling_options_without_mutating_caller_inputs(
-        self, assert_no_googleapis_calls
+    @pytest.mark.parametrize(
+        ("make_caller_options", "expected_quota_project"),
+        [
+            pytest.param(
+                lambda: client_options_lib.ClientOptions(quota_project_id="qp-1"),
+                "qp-1",
+                id="client_options_obj",
+            ),
+            pytest.param(
+                lambda: {"quota_project_id": "qp-2"},
+                "qp-2",
+                id="client_options_dict",
+            ),
+            pytest.param(
+                lambda: MappingProxyType({"quota_project_id": "qp-3"}),
+                "qp-3",
+                id="client_options_mapping_proxy",
+            ),
+        ],
+    )
+    def test_inherit_universe_preserves_sibling_options_without_mutation(
+        self, make_caller_options, expected_quota_project
     ):
-        pytest.importorskip("google.cloud.bigquery_storage")
-        creds = make_mock_credentials(TPC_UNIVERSE)
-        client = bigquery.Client(
-            project=DEFAULT_PROJECT_ID,
-            credentials=creds,
-            client_options={"universe_domain": TPC_UNIVERSE},
-        )
-        caller_options = client_options_lib.ClientOptions(quota_project_id="qp-1")
-        caller_dict: dict[str, Any] = {"quota_project_id": "qp-2"}
+        caller_options = make_caller_options()
 
-        propagated_obj = _helpers._inherit_universe_in_client_options(
+        propagated = _helpers._inherit_universe_in_client_options(
             TPC_UNIVERSE, caller_options
         )
-        propagated_dict = _helpers._inherit_universe_in_client_options(
-            TPC_UNIVERSE, caller_dict
-        )
-        bqs_from_obj = client._ensure_bqstorage_client(client_options=caller_options)
-        bqs_from_dict = client._ensure_bqstorage_client(client_options=caller_dict)
 
-        assert propagated_obj is not None
-        assert propagated_obj.universe_domain == TPC_UNIVERSE
-        assert propagated_obj.quota_project_id == "qp-1"
-        assert propagated_dict is not None
-        assert propagated_dict.universe_domain == TPC_UNIVERSE
-        assert propagated_dict.quota_project_id == "qp-2"
-        assert bqs_from_obj is not None
-        assert bqs_from_obj.universe_domain == TPC_UNIVERSE
-        assert bqs_from_dict is not None
-        assert bqs_from_dict.universe_domain == TPC_UNIVERSE
-        assert caller_options.universe_domain is None
-        assert caller_options.quota_project_id == "qp-1"
-        assert caller_dict == {"quota_project_id": "qp-2"}
+        assert propagated is not None
+        assert propagated.universe_domain == TPC_UNIVERSE
+        assert propagated.quota_project_id == expected_quota_project
+        if isinstance(caller_options, MappingProxyType):
+            assert dict(caller_options) == {"quota_project_id": expected_quota_project}
+        elif isinstance(caller_options, dict):
+            assert caller_options == {"quota_project_id": expected_quota_project}
+        else:
+            assert caller_options.universe_domain is None
+            assert caller_options.quota_project_id == expected_quota_project
+
+    @pytest.mark.parametrize(
+        "make_caller_options",
+        [
+            pytest.param(
+                lambda: client_options_lib.ClientOptions(quota_project_id="qp-1"),
+                id="client_options_obj",
+            ),
+            pytest.param(
+                lambda: {"quota_project_id": "qp-2"},
+                id="client_options_dict",
+            ),
+            pytest.param(
+                lambda: MappingProxyType({"quota_project_id": "qp-3"}),
+                id="client_options_mapping_proxy",
+            ),
+        ],
+    )
+    def test_ensure_bqstorage_client_inherits_universe_without_mutating_caller_options(
+        self, assert_no_googleapis_calls, tpc_client, make_caller_options
+    ):
+        caller_options = make_caller_options()
+
+        bqs_client = tpc_client._ensure_bqstorage_client(client_options=caller_options)
+
+        assert bqs_client is not None
+        assert bqs_client.universe_domain == TPC_UNIVERSE
+        assert getattr(caller_options, "universe_domain", None) is None
+        if isinstance(caller_options, (dict, MappingProxyType)):
+            assert "universe_domain" not in caller_options
+
+    def test_get_client_universe_accepts_non_dict_mapping(self):
+        assert (
+            _helpers._get_client_universe(
+                MappingProxyType({"universe_domain": TPC_UNIVERSE})
+            )
+            == TPC_UNIVERSE
+        )
 
     @pytest.mark.parametrize(
         "make_options",
@@ -368,11 +434,10 @@ class TestEnsureBqStorageClientTPC:
         ],
     )
     def test_explicit_gdu_parent_overrides_tpc_env_var_in_bqstorage_client(
-        self, monkeypatch, make_options
+        self, bigquery_storage, monkeypatch, make_options
     ):
-        pytest.importorskip("google.cloud.bigquery_storage")
         monkeypatch.setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", TPC_UNIVERSE)
-        gdu_creds = make_mock_credentials(DEFAULT_UNIVERSE)
+        gdu_creds = make_fake_credentials(DEFAULT_UNIVERSE)
         client = bigquery.Client(
             project=DEFAULT_PROJECT_ID,
             credentials=gdu_creds,
@@ -401,6 +466,27 @@ class TestEnsureBqStorageClientTPC:
         assert from_obj is empty_obj
         assert from_obj.universe_domain is None
 
+    def test_default_gdu_parent_normalizes_empty_string_child_universe_without_mutation(
+        self,
+    ):
+        caller_dict: dict[str, Any] = {"universe_domain": ""}
+        caller_obj = client_options_lib.ClientOptions(universe_domain="")
+
+        from_dict = _helpers._inherit_universe_in_client_options(
+            DEFAULT_UNIVERSE, caller_dict
+        )
+        from_obj = _helpers._inherit_universe_in_client_options(
+            DEFAULT_UNIVERSE, caller_obj
+        )
+
+        assert from_dict is not None
+        assert from_dict.universe_domain == DEFAULT_UNIVERSE
+        assert from_obj is not None
+        assert from_obj is not caller_obj
+        assert from_obj.universe_domain == DEFAULT_UNIVERSE
+        assert caller_dict == {"universe_domain": ""}
+        assert caller_obj.universe_domain == ""
+
     @pytest.mark.parametrize(
         "child_options",
         [
@@ -415,9 +501,8 @@ class TestEnsureBqStorageClientTPC:
         ],
     )
     def test_explicit_child_universe_domain_is_preserved_with_anon_creds(
-        self, assert_no_googleapis_calls, child_options
+        self, bigquery_storage, assert_no_googleapis_calls, child_options
     ):
-        pytest.importorskip("google.cloud.bigquery_storage")
         anon = auth_credentials.AnonymousCredentials()
         client = bigquery.Client(
             project=DEFAULT_PROJECT_ID,
@@ -432,21 +517,13 @@ class TestEnsureBqStorageClientTPC:
         assert OTHER_TPC_UNIVERSE in bqstorage_client.api_endpoint
 
     def test_conflicting_child_universe_domain_fails_closed(
-        self, assert_no_googleapis_calls
+        self, assert_no_googleapis_calls, tpc_client
     ):
-        pytest.importorskip("google.cloud.bigquery_storage")
-        creds = make_mock_credentials(TPC_UNIVERSE)
-        client = bigquery.Client(
-            project=DEFAULT_PROJECT_ID,
-            credentials=creds,
-            client_options={"universe_domain": TPC_UNIVERSE},
-        )
-
         with pytest.raises(
             UniverseMismatchError,
             match=rf"\({OTHER_TPC_UNIVERSE}\).*\({TPC_UNIVERSE}\)",
         ):
-            client._ensure_bqstorage_client(
+            tpc_client._ensure_bqstorage_client(
                 client_options={"universe_domain": OTHER_TPC_UNIVERSE}
             )
 
@@ -461,11 +538,15 @@ class TestEnsureBqStorageClientTPC:
         ],
     )
     def test_default_universe_api_endpoint_is_not_treated_as_custom(
-        self, monkeypatch, assert_no_googleapis_calls, recwarn, api_endpoint
+        self,
+        bigquery_storage,
+        monkeypatch,
+        assert_no_googleapis_calls,
+        recwarn,
+        api_endpoint,
     ):
-        pytest.importorskip("google.cloud.bigquery_storage")
         monkeypatch.setenv("BIGQUERY_EMULATOR_HOST", EMULATOR_HOST)
-        creds = make_mock_credentials(TPC_UNIVERSE)
+        creds = make_fake_credentials(TPC_UNIVERSE)
         client = bigquery.Client(
             project=DEFAULT_PROJECT_ID,
             credentials=creds,
@@ -477,49 +558,48 @@ class TestEnsureBqStorageClientTPC:
 
         bqstorage_client = client._ensure_bqstorage_client()
 
-        assert len(recwarn) == 0
+        assert not recwarn
         assert bqstorage_client is not None
         assert bqstorage_client.universe_domain == TPC_UNIVERSE
         assert TPC_UNIVERSE in bqstorage_client.api_endpoint
 
-    def test_empty_emulator_host_env_var_is_not_treated_as_custom(
-        self, monkeypatch, assert_no_googleapis_calls, recwarn
+    @pytest.mark.parametrize(
+        "emulator_host",
+        [
+            pytest.param("", id="empty_string"),
+            pytest.param(
+                "https://bigquery.googleapis.com/",
+                id="default_host_with_trailing_slash",
+            ),
+        ],
+    )
+    def test_non_custom_emulator_host_env_var_is_not_treated_as_custom(
+        self,
+        monkeypatch,
+        assert_no_googleapis_calls,
+        recwarn,
+        tpc_client,
+        emulator_host,
     ):
-        pytest.importorskip("google.cloud.bigquery_storage")
-        monkeypatch.setenv("BIGQUERY_EMULATOR_HOST", "")
-        creds = make_mock_credentials(TPC_UNIVERSE)
-        client = bigquery.Client(
-            project=DEFAULT_PROJECT_ID,
-            credentials=creds,
-            client_options={"universe_domain": TPC_UNIVERSE},
-        )
+        monkeypatch.setenv("BIGQUERY_EMULATOR_HOST", emulator_host)
 
-        bqstorage_client = client._ensure_bqstorage_client()
+        bqstorage_client = tpc_client._ensure_bqstorage_client()
 
-        assert len(recwarn) == 0
+        assert not recwarn
         assert bqstorage_client is not None
         assert bqstorage_client.universe_domain == TPC_UNIVERSE
 
     def test_custom_api_endpoint_without_bqstorage_endpoint_warns_via_dbapi(
-        self, assert_no_googleapis_calls
+        self, assert_no_googleapis_calls, custom_endpoint_client
     ):
-        pytest.importorskip("google.cloud.bigquery_storage")
-        untagged_creds = make_mock_credentials(DEFAULT_UNIVERSE)
-        client = bigquery.Client(
-            project=DEFAULT_PROJECT_ID,
-            credentials=untagged_creds,
-            client_options={"api_endpoint": TPC_BQ_API_ENDPOINT},
-        )
-
         with pytest.warns(UserWarning, match=r"custom BigQuery api_endpoint.*REST"):
-            conn = dbapi.connect(client=client)
+            conn = dbapi.connect(client=custom_endpoint_client)
 
         assert conn._bqstorage_client is None
 
     def test_emulator_host_in_tpc_universe_warns_and_falls_back_to_rest(
-        self, monkeypatch, assert_no_googleapis_calls
+        self, bigquery_storage, monkeypatch, assert_no_googleapis_calls
     ):
-        pytest.importorskip("google.cloud.bigquery_storage")
         monkeypatch.setenv("BIGQUERY_EMULATOR_HOST", EMULATOR_HOST)
         anon = auth_credentials.AnonymousCredentials()
         client = bigquery.Client(
@@ -550,68 +630,60 @@ class TestEnsureBqStorageClientTPC:
         ],
     )
     def test_custom_api_endpoint_allows_explicit_bqstorage_api_endpoint(
-        self, assert_no_googleapis_calls, bqs_options
+        self, assert_no_googleapis_calls, custom_endpoint_client, bqs_options
     ):
-        pytest.importorskip("google.cloud.bigquery_storage")
-        untagged_creds = make_mock_credentials(DEFAULT_UNIVERSE)
-        client = bigquery.Client(
-            project=DEFAULT_PROJECT_ID,
-            credentials=untagged_creds,
-            client_options={"api_endpoint": TPC_BQ_API_ENDPOINT},
+        bqstorage_client = custom_endpoint_client._ensure_bqstorage_client(
+            client_options=bqs_options
         )
-
-        bqstorage_client = client._ensure_bqstorage_client(client_options=bqs_options)
 
         assert bqstorage_client is not None
         assert TPC_UNIVERSE in bqstorage_client.api_endpoint
         assert "googleapis.com" not in bqstorage_client.api_endpoint
 
     def test_custom_api_endpoint_preserves_explicit_bqstorage_client_without_warning(
-        self, assert_no_googleapis_calls, recwarn
+        self,
+        bigquery_storage,
+        assert_no_googleapis_calls,
+        recwarn,
+        custom_endpoint_client,
     ):
-        bigquery_storage = pytest.importorskip("google.cloud.bigquery_storage")
-        untagged_creds = make_mock_credentials(DEFAULT_UNIVERSE)
-        client = bigquery.Client(
-            project=DEFAULT_PROJECT_ID,
-            credentials=untagged_creds,
-            client_options={"api_endpoint": TPC_BQ_API_ENDPOINT},
-        )
         existing_bqs = mock.create_autospec(
             bigquery_storage.BigQueryReadClient, instance=True, spec_set=True
         )
 
-        result = client._ensure_bqstorage_client(bqstorage_client=existing_bqs)
+        result = custom_endpoint_client._ensure_bqstorage_client(
+            bqstorage_client=existing_bqs
+        )
 
-        assert len(recwarn) == 0
+        assert not recwarn
         assert result is existing_bqs
 
     def test_to_arrow_falls_back_cleanly_to_rest_on_custom_api_endpoint(
-        self, assert_no_googleapis_calls
+        self, assert_no_googleapis_calls, custom_endpoint_client
     ):
         pytest.importorskip("numpy")
         pyarrow = pytest.importorskip("pyarrow")
-        pytest.importorskip("google.cloud.bigquery_storage")
 
-        untagged_creds = make_mock_credentials(DEFAULT_UNIVERSE)
-        client = bigquery.Client(
-            project=DEFAULT_PROJECT_ID,
-            credentials=untagged_creds,
-            client_options={"api_endpoint": TPC_BQ_API_ENDPOINT},
-        )
         fields = [schema.SchemaField("name", "STRING", mode="REQUIRED")]
         rows = [{"f": [{"v": "Alice"}]}]
         api_request = mock.create_autospec(
-            client._connection.api_request,
+            custom_endpoint_client._connection.api_request,
             spec_set=True,
             return_value={"rows": rows},
         )
 
         row_iter = bq_table.RowIterator(
-            client,
+            custom_endpoint_client,
             api_request,
-            "/projects/test-proj/datasets/ds/tables/tbl/data",
+            (
+                f"/projects/{DEFAULT_PROJECT_ID}"
+                f"/datasets/{DEFAULT_DATASET_ID}"
+                f"/tables/{DEFAULT_TABLE_ID}/data"
+            ),
             fields,
-            table=bq_table.TableReference.from_string("test-proj.ds.tbl"),
+            table=bq_table.TableReference.from_string(
+                f"{DEFAULT_PROJECT_ID}.{DEFAULT_DATASET_ID}.{DEFAULT_TABLE_ID}"
+            ),
             total_rows=1,
         )
 
@@ -621,10 +693,45 @@ class TestEnsureBqStorageClientTPC:
         assert isinstance(arrow_tbl, pyarrow.Table)
         assert arrow_tbl.to_pydict() == {"name": ["Alice"]}
 
+    def test_to_arrow_raises_clear_error_on_multi_page_custom_api_endpoint(
+        self, assert_no_googleapis_calls, custom_endpoint_client
+    ):
+        pytest.importorskip("numpy")
+        pytest.importorskip("pyarrow")
+        from google.cloud.bigquery import _arrow_query
 
-def test_validate_universe_skips_uncached_compute_engine_credentials():
-    from google.auth import compute_engine
+        fields = [schema.SchemaField("name", "STRING", mode="REQUIRED")]
+        api_request = mock.create_autospec(
+            custom_endpoint_client._connection.api_request,
+            spec_set=True,
+        )
 
+        row_iter = bq_table.RowIterator(
+            custom_endpoint_client,
+            api_request,
+            (
+                f"/projects/{DEFAULT_PROJECT_ID}"
+                f"/datasets/{DEFAULT_DATASET_ID}"
+                f"/tables/{DEFAULT_TABLE_ID}/data"
+            ),
+            fields,
+            table=bq_table.TableReference.from_string(
+                f"{DEFAULT_PROJECT_ID}.{DEFAULT_DATASET_ID}.{DEFAULT_TABLE_ID}"
+            ),
+            first_page_response={"jobComplete": True, "pageToken": "next-page"},
+        )
+
+        with (
+            pytest.warns(UserWarning, match=r"custom BigQuery api_endpoint.*REST"),
+            pytest.raises(
+                ValueError,
+                match=r"custom BigQuery api_endpoint or BIGQUERY_EMULATOR_HOST",
+            ),
+        ):
+            list(_arrow_query.download_arrow_from_job(row_iter))
+
+
+def _make_test_compute_credentials():
     class _TestComputeCredentials(compute_engine.Credentials):
         @property
         def universe_domain(self) -> str:
@@ -632,29 +739,54 @@ def test_validate_universe_skips_uncached_compute_engine_credentials():
                 raise AssertionError("MDS should not be queried during init")
             return self._universe_domain
 
-    gce_creds = _TestComputeCredentials()
+    return _TestComputeCredentials()
+
+
+def test_validate_universe_skips_uncached_compute_engine_credentials():
+    gce_creds = _make_test_compute_credentials()
     gce_creds._universe_domain_cached = False
+
     _helpers._validate_universe(TPC_UNIVERSE, gce_creds)
 
+
+def test_validate_universe_raises_for_cached_mismatched_compute_engine_credentials():
+    gce_creds = _make_test_compute_credentials()
     gce_creds._universe_domain_cached = True
     gce_creds._universe_domain = DEFAULT_UNIVERSE
-    with pytest.raises(UniverseMismatchError):
+
+    with pytest.raises(
+        UniverseMismatchError,
+        match=rf"\({TPC_UNIVERSE}\).*\({DEFAULT_UNIVERSE}\)",
+    ):
         _helpers._validate_universe(TPC_UNIVERSE, gce_creds)
 
 
-def test_validate_universe_skips_none_and_legacy_credentials():
-    _helpers._validate_universe(TPC_UNIVERSE, None)
+class _LegacyCredsWithoutUniverse:
+    pass
 
-    class _LegacyCreds:
-        pass
 
-    class _NonStrUniverseCreds:
-        universe_domain = 123
+class _NonStrUniverseCreds:
+    universe_domain = 123
 
-    _helpers._validate_universe(TPC_UNIVERSE, _LegacyCreds())  # type: ignore[arg-type]
-    _helpers._validate_universe(TPC_UNIVERSE, _NonStrUniverseCreds())  # type: ignore[arg-type]
+
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        pytest.param(None, id="none_credentials"),
+        pytest.param(_LegacyCredsWithoutUniverse(), id="missing_universe_domain_attr"),
+        pytest.param(_NonStrUniverseCreds(), id="non_str_universe_domain_attr"),
+    ],
+)
+def test_validate_universe_skips_none_and_legacy_credentials(credentials):
+    _helpers._validate_universe(TPC_UNIVERSE, credentials)  # type: ignore[arg-type]
 
 
 def test_validate_universe_skips_async_anonymous_credentials():
     aio_creds = pytest.importorskip("google.auth.aio.credentials")
-    _helpers._validate_universe(TPC_UNIVERSE, aio_creds.AnonymousCredentials())
+    client = bigquery.Client(
+        project=DEFAULT_PROJECT_ID,
+        credentials=aio_creds.AnonymousCredentials(),
+        client_options={"universe_domain": TPC_UNIVERSE},
+    )
+
+    assert client.universe_domain == TPC_UNIVERSE

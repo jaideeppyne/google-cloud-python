@@ -688,6 +688,11 @@ class Client(ClientWithProject):
             ``google-cloud-bigquery-storage`` is missing/outdated or if a
             custom BigQuery endpoint is configured without an explicit
             BigQuery Storage ``api_endpoint``.
+
+        Raises:
+            google.api_core.universe.UniverseMismatchError: If ``client_options``
+                specifies a ``universe_domain`` that conflicts with this
+                client's credentials.
         """
 
         try:

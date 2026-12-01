@@ -32,16 +32,6 @@ from google.api_core import client_options as client_options_lib
 from google.api_core.universe import UniverseMismatchError
 from google.auth import compute_engine
 from google.auth import credentials as ga_credentials  # type: ignore
-
-try:
-    from google.auth.aio import credentials as _aio_credentials
-
-    _ANONYMOUS_CREDENTIAL_TYPES: tuple[type[Any], ...] = (
-        ga_credentials.AnonymousCredentials,
-        _aio_credentials.AnonymousCredentials,
-    )
-except ImportError:  # pragma: NO COVER
-    _ANONYMOUS_CREDENTIAL_TYPES = (ga_credentials.AnonymousCredentials,)
 from google.cloud._helpers import (
     _RFC3339_MICROS,
     _RFC3339_NO_FRACTION,
@@ -52,6 +42,16 @@ from google.cloud._helpers import (
 )
 
 from google.cloud.bigquery import enums
+
+try:
+    from google.auth.aio import credentials as _aio_credentials
+
+    _ANONYMOUS_CREDENTIAL_TYPES: tuple[type[Any], ...] = (
+        ga_credentials.AnonymousCredentials,
+        _aio_credentials.AnonymousCredentials,
+    )
+except ImportError:  # pragma: NO COVER
+    _ANONYMOUS_CREDENTIAL_TYPES = (ga_credentials.AnonymousCredentials,)
 
 TimeoutType = Union[float, None]
 
@@ -156,6 +156,17 @@ def _inherit_universe_in_client_options(
     """Inherit parent universe domain when child client_options leaves it unset.
 
     Caller-supplied mappings and ``ClientOptions`` instances are not mutated.
+
+    Args:
+        parent_universe: The resolved universe domain of the parent client.
+        client_options: Optional child client options mapping or object.
+            When ``None``, a new ``ClientOptions`` is created only if
+            inheritance is needed.
+
+    Returns:
+        A ``ClientOptions`` instance with ``universe_domain`` populated when
+        needed, or ``None`` when ``client_options`` is ``None`` and the
+        parent uses the default universe with no overriding env var.
     """
     should_inherit = (
         parent_universe != _DEFAULT_UNIVERSE
