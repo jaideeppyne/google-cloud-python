@@ -4,6 +4,14 @@
 
 [1]: https://pypi.org/project/google-cloud-storage/#history
 
+## [3.17.3](https://github.com/googleapis/google-cloud-python/compare/google-cloud-storage-v3.17.2...google-cloud-storage-v3.17.3) (2026-12-03)
+
+
+### Bug Fixes
+
+* **storage:** pass universe_domain in generate_signed_post_policy_v4 ([#19243](https://github.com/googleapis/google-cloud-python/issues/19243)) ([4e60cbf](https://github.com/googleapis/google-cloud-python/commit/4e60cbfe6afe65bc83572350fb62914ba5c5d9ef))
+* **storage:** send gRPC keepalive pings on AsyncGrpcClient channels ([#19167](https://github.com/googleapis/google-cloud-python/issues/19167)) ([f935689](https://github.com/googleapis/google-cloud-python/commit/f93568930b3506c76cb6b5afb8696fa8063fd186))
+
 ## [3.17.2](https://github.com/googleapis/google-cloud-python/compare/google-cloud-storage-v3.17.1...google-cloud-storage-v3.17.2) (2026-11-23)
 
 
